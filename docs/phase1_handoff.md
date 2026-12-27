@@ -48,7 +48,7 @@
 | `docs/phase1_report.md` | Phase 1 实验步骤与结果报告 |
 | `scenarios/demo/` | 演示场景 `dataset.json`、`scenario_config.json` 及 `logs/<policy>_seed0/` |
 | `FIFO/` | 原有容器放置基线（未改动，仅作参考） |
-| `datasets/sample_dataset2.json`、`.venv/` | 官方示例数据集、虚拟环境（Python 3.14.0） |
+| `.venv/` | 虚拟环境（Python 3.14.0） |
 
 ## 遗留问题或下一步计划
 
