@@ -9,6 +9,7 @@ import json
 import math
 import tempfile
 from pathlib import Path
+from statistics import NormalDist
 
 from .config import ScenarioConfig
 from .policies.base import all_cloud, all_edge, all_local
@@ -164,12 +165,149 @@ def check_mobility_constraint() -> None:
         raise AssertionError("卸载到非关联 RSU 应抛出 ValueError")
 
 
+def check_per_type_and_fairness() -> None:
+    print("== Phase 2: 按任务类型分解 + 公平指标口径 ==")
+    from .metrics import run_metrics
+
+    cfg = ScenarioConfig(name="verify_p2", seed=1, rows=2, cols=2, horizon_ticks=100, vehicle_count=3,
+                         arrival_rate_per_vehicle_per_sec=2.0)
+    with tempfile.TemporaryDirectory() as tmp:
+        generate_scenario(cfg, tmp)
+        res_edge = run_simulation(tmp, all_edge, seed=7, logs_directory=Path(tmp) / "e", save_logs=False)
+        row = run_metrics(res_edge.summary, res_edge.tasks)
+
+        types = sorted({t["type"] for t in res_edge.tasks})
+        assert sum(row[f"{t}.arrived"] for t in types) == row["tasks_arrived"]
+        assert sum(row[f"{t}.completed"] for t in types) == row["tasks_completed"]
+        assert sum(row[f"{t}.timed_out"] for t in types) == row["tasks_timed_out"]
+        print(f"  [OK] 类型分解守恒: {len(types)} 类任务 arrived/completed/timed_out 之和与总数一致")
+
+        for t in types:
+            delays = [r["delay_s"] for r in res_edge.tasks if r["type"] == t and r["finished"]]
+            expected = sum(delays) / len(delays)
+            assert math.isclose(row[f"{t}.avg_delay_s"], expected, abs_tol=1e-9)
+        print("  [OK] 各类型平均时延与任务明细手算一致")
+
+        assert row["fairness_applicable"] is True and 0 < row["jain_fairness_index"] <= 1
+        res_local = run_simulation(tmp, all_local, seed=7, logs_directory=Path(tmp) / "l", save_logs=False)
+        row_local = run_metrics(res_local.summary, res_local.tasks)
+        assert row_local["fairness_applicable"] is False
+        assert math.isnan(row_local["rsu_utilization_cv"]) and math.isnan(row_local["jain_fairness_index"])
+        assert row_local["rsu_active_count"] == 0
+        print("  [OK] 无 RSU 负载时 fairness_applicable=False，CV/Jain 记为 NaN；有负载时正常计算")
+
+
+def check_aggregation() -> None:
+    print("== Phase 2: 跨 seed 聚合 ==")
+    from .metrics import aggregate
+
+    rows = [
+        {"scenario": "s", "policy": "p", "seed": i, "metric_a": v, "flag_metric": float("nan") if i < 2 else 1.0}
+        for i, v in enumerate([1.0, 2.0, 3.0, 4.0])
+    ]
+    agg = {(r["policy"], r["metric"]): r for r in aggregate(rows)}
+    a = agg[("p", "metric_a")]
+    _approx("aggregate mean", a["mean"], 2.5)
+    _approx("aggregate std(ddof=1)", a["std"], math.sqrt(5 / 3))
+    _approx("aggregate median", a["median"], 2.5)
+    _approx("aggregate q1", a["q1"], 1.75)
+    _approx("aggregate q3", a["q3"], 3.25)
+    _approx("aggregate iqr", a["iqr"], 1.5)
+    assert a["n"] == 4
+    nan_metric = agg[("p", "flag_metric")]
+    assert nan_metric["n"] == 2 and math.isclose(nan_metric["mean"], 1.0)
+    print("  [OK] 聚合忽略 NaN，按有效样本计算 n / mean / std / median / IQR")
+
+
+def check_wilcoxon() -> None:
+    print("== Phase 2: Wilcoxon 配对检验 ==")
+    from .metrics import wilcoxon_signed_rank
+
+    stat, p = wilcoxon_signed_rank([1, 2, 3, 4, 5], [0, 0, 0, 0, 0])
+    assert stat == 0 and math.isclose(p, 2 / 32), (stat, p)
+    print(f"  [OK] n=5 全正差值: T={stat}, p={p:.6f} (精确解 0.0625)")
+
+    stat, p = wilcoxon_signed_rank([1, 2, 3, 4, 5, 6], [0] * 6)
+    assert stat == 0 and math.isclose(p, 2 / 64), (stat, p)
+    print(f"  [OK] n=6 全正差值: T={stat}, p={p:.6f} (精确解 0.03125)")
+
+    stat, p = wilcoxon_signed_rank([0, 1, 2, 3, 4], [0] * 5)
+    assert stat == 0 and math.isclose(p, 2 / 16), (stat, p)
+    print(f"  [OK] 零差值丢弃后 n=4: T={stat}, p={p:.6f} (精确解 0.125)")
+
+    stat, p = wilcoxon_signed_rank([1, 2, 3], [1, 2, 3])
+    assert math.isnan(stat) and math.isnan(p)
+    print("  [OK] 全零差值返回 NaN")
+
+    stat, p = wilcoxon_signed_rank(list(range(20, 0, -1)), [0] * 20)
+    mean = 20 * 21 / 4
+    z = (mean - 0.5) / math.sqrt(20 * 21 * 41 / 24)
+    expected_p = 2 * NormalDist().cdf(-z)
+    assert stat == 0 and math.isclose(p, expected_p, rel_tol=1e-12)
+    print(f"  [OK] n=20 走正态近似: p={p:.6e} (期望 {expected_p:.6e})")
+
+
+def check_log_switch() -> None:
+    print("== Phase 2: 日志开关 ==")
+    cfg = _single_task_config()
+    with tempfile.TemporaryDirectory() as tmp:
+        generate_scenario(cfg, tmp)
+        logs_dir = Path(tmp) / "logs_off"
+        run_simulation(tmp, all_local, seed=0, scripted_tasks=[SCRIPTED_TASK], logs_directory=logs_dir, save_logs=False)
+        assert not logs_dir.exists(), "save_logs=False 时不应创建日志目录"
+        print("  [OK] save_logs=False 不生成日志目录")
+
+        logs_on = Path(tmp) / "logs_on"
+        run_simulation(tmp, all_local, seed=0, scripted_tasks=[SCRIPTED_TASK], logs_directory=logs_on, save_logs=True)
+        assert (logs_on / "OffloadingWorld.msgpack").exists(), "save_logs=True 应写出 msgpack 日志"
+        print("  [OK] save_logs=True 正常写出日志")
+
+
+def check_batch_pipeline() -> None:
+    print("== Phase 2: 批量实验落盘 ==")
+    import pandas as pd
+
+    from .evaluate import parse_seeds, run_batch
+
+    assert parse_seeds("0-2,5") == [0, 1, 2, 5]
+    print("  [OK] seed 列表解析: 0-2,5 -> [0, 1, 2, 5]")
+
+    cfg = ScenarioConfig(name="verify_batch", seed=1, rows=2, cols=2, horizon_ticks=50, vehicle_count=2,
+                         arrival_rate_per_vehicle_per_sec=1.0)
+    with tempfile.TemporaryDirectory() as tmp:
+        scenario_dir = Path(tmp) / "sc"
+        generate_scenario(cfg, scenario_dir)
+        out = Path(tmp) / "res"
+        paths = run_batch([str(scenario_dir)], ["all_local", "all_edge"], [0, 1], out, verbose=False)
+        metrics = pd.read_csv(paths["metrics"])
+        tasks = pd.read_csv(paths["tasks"])
+        summary = pd.read_csv(paths["summary"])
+        wilcoxon = pd.read_csv(paths["wilcoxon"])
+        assert len(metrics) == 4, len(metrics)
+        assert len(tasks) == int(metrics["tasks_arrived"].sum()), len(tasks)
+        assert set(summary["policy"]) == {"all_local", "all_edge"}
+        assert len(wilcoxon) > 0 and set(wilcoxon["metric"]) <= set(metrics.columns)
+        assert not (out / "logs").exists(), "默认不写逐 tick 日志"
+        print(f"  [OK] metrics={len(metrics)} 行, tasks={len(tasks)} 行, summary={len(summary)} 行, wilcoxon={len(wilcoxon)} 行")
+
+        paths2 = run_batch([str(scenario_dir)], ["all_local", "all_edge"], [0, 1], out, skip_existing=True, verbose=False)
+        assert len(pd.read_csv(paths2["metrics"])) == 4
+        print("  [OK] skip_existing 重跑不产生重复行")
+
+
 def main() -> None:
     check_closed_form()
     check_timeout()
     check_conservation_and_determinism()
     check_mobility_constraint()
     print("\nPhase 1 全部校验通过。")
+
+    check_per_type_and_fairness()
+    check_aggregation()
+    check_wilcoxon()
+    check_log_switch()
+    check_batch_pipeline()
+    print("\nPhase 2 全部校验通过。")
 
 
 if __name__ == "__main__":

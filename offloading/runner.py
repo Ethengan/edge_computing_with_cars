@@ -35,6 +35,7 @@ def run_simulation(
     logs_directory: str | Path | None = None,
     scripted_tasks: list[dict] | None = None,
     config_override: ScenarioConfig | None = None,
+    save_logs: bool = True,
 ) -> RunResult:
     scenario_dir = Path(scenario_dir)
     dataset_path, config = load_scenario(scenario_dir)
@@ -50,9 +51,11 @@ def run_simulation(
         scheduler=OffloadingScheduler,
         tick_duration=config.tick_seconds,
         tick_unit="seconds",
-        dump_interval=config.horizon_ticks + 1,  # > 总步数，避免日志被分块覆盖
+        dump_interval=config.horizon_ticks + 1 if save_logs else float("inf"),  # > 总步数，避免日志被分块覆盖
         logs_directory=str(logs_dir),
     )
+    if not save_logs:
+        simulator.monitor = lambda: None  # 批量实验跳过逐 tick 日志收集与落盘
     simulator.random.seed(seed)
     simulator.initialize(input_file=str(dataset_path))
 
@@ -89,9 +92,12 @@ def main() -> None:
     parser.add_argument("--policy", default="all_edge", choices=sorted(POLICIES))
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--logs-dir", default=None)
+    parser.add_argument("--no-logs", action="store_true", help="不写 EdgeSimPy 逐 tick 日志")
     args = parser.parse_args()
 
-    result = run_simulation(args.scenario, POLICIES[args.policy], seed=args.seed, logs_directory=args.logs_dir)
+    result = run_simulation(
+        args.scenario, POLICIES[args.policy], seed=args.seed, logs_directory=args.logs_dir, save_logs=not args.no_logs
+    )
     print(json.dumps(result.summary, ensure_ascii=False, indent=2))
     print(f"日志目录: {result.logs_directory}")
 

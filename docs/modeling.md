@@ -1,6 +1,6 @@
 # 车联网边缘卸载仿真建模说明
 
-> 依据：EdgeSimPy v1.1.0（Mesa tick 推进）。基线 `FIFO/` 为原生容器放置基线，保留作参考；本建模在其之上构建**任务卸载层**。
+> 依据：EdgeSimPy v1.1.0（Mesa tick 推进）。在 EdgeSimPy 之上构建**任务卸载层**（不使用原生容器部署流程）。
 > 状态：设计定稿（默认选项已确认），Phase 1 实现前以此为准。
 
 ## 1. 研究问题
@@ -92,14 +92,14 @@
 | 降能耗、提利用率 | 总能耗（J）、RSU 平均 CPU 利用率、单完成任务能耗、活跃 RSU 数 |
 | 负载均衡 | 各 RSU 利用率的变异系数 CV = σ/μ、Jain 公平指数 `(Σu)² / (N·Σu²)`、最大/最小利用率比 |
 
-辅助指标（部署/迁移/网络）沿用 `FIFO/logs` 可算字段：放置成功率、部署时延分解、层拉取次数、数据量等。
+辅助指标（部署/迁移/网络，如放置成功率、部署时延分解、层拉取次数、数据量）在原生日志模式（`save_logs=True`）下可另行统计。
 
 ## 7. 策略接口
 
 - 每 tick 被调用一次的纯函数：输入当前状态（车辆位置、新任务、各 RSU 利用率/队列/能耗），
 - 输出：每个新任务的 `(执行位置, 目标 RSU)` + 各 RSU 的 CPU 份额分配向量；
 - 不得预知未来；策略可带内部状态。
-- 基线策略：全本地、全边缘、全云端、随机、**任务级 FIFO 首次适配**（现有 `FIFO/` 容器语义的迁移版）、贪心加权（时延/能耗权重可调）。
+- 基线策略：全本地、全边缘、全云端、随机、**任务级 FIFO 首次适配**、贪心加权（时延/能耗权重可调）。
 - 新策略（贪心加权、Lyapunov、启发式、RL 等）同签名插件接入，统一评估框架跑 策略 × 场景 × seed。
 
 ## 8. 已确认的默认建模选择
@@ -134,3 +134,21 @@
 - 超时：任务仍在执行时若已耗时超过 deadline 即标记超时；时延 = 完成时刻 − 到达时刻。到达但仿真结束仍未完成的任务计入 `tasks_unfinished`。
 - 策略接口：`policy(state) -> {task_id: {"place": "local|edge|cloud", "rsu_id": int|None}}`，`edge` 的目标 RSU 必须等于车辆当前关联 RSU，否则抛 `ValueError`。
 - 日志：`OffloadingWorld.msgpack` 记录每 tick 汇总指标；`dump_interval = horizon_ticks + 1` 保证单次 dump 不丢数据。
+
+## 11. Phase 2 实现约定（代码：`offloading/metrics.py`、`offloading/evaluate.py`）
+
+- 批量入口：`python -m offloading.evaluate --scenarios ... --policies ... --seeds 0-9 --output results/<name>`；同场景所有策略使用同一 seed 集合（公共随机数），seed 同时驱动任务到达流与车辆初始状态。
+- 日志控制：`run_simulation(..., save_logs=False)`（`evaluate` 默认）把 `simulator.monitor` 置为空操作、`dump_interval=inf`，不写任何逐 tick 日志；`--save-logs` 或 `runner --no-logs` 反向切换。
+- 输出文件（`results/<name>/`，不建议提交）：
+  - `metrics.csv`：每行 = scenario × policy × seed；列为 run 级指标（同 `summary()` 字段，不含 `rsu_avg_utilization_by_id`）+ 派生指标 + `<type>.<metric>` 类型分解列。
+  - `tasks.csv`：全部任务明细，前 3 列为 scenario / policy / seed，其余同 `task_records()`。
+  - `summary.csv`（长表）：scenario, policy, metric, n, mean, std(ddof=1, n<2 为 NaN), median, q1, q3, iqr（分位数线性插值，忽略 NaN；n 为有效样本数）。
+  - `wilcoxon.csv`：scenario, policy_a, policy_b, metric, n_pairs, mean_a, mean_b, stat, p_value。同场景同 seed 配对，`stat = min(W+, W-)`，双侧 p；零差值丢弃；无并列且 n≤15 用精确分布，否则正态近似（连续性校正 + 并列校正）。检验指标为 `KEY_METRICS`（时延、超时率、完成率、各能耗项、利用率、CV、Jain、单完成任务能耗）。
+  - `run_config.json`：策略 / seed / 场景 / 日志开关快照。
+- 派生指标：
+  - `energy_per_completed_task_j = total_energy_j / tasks_completed`（含 RSU 静态功耗，无可比性时需结合能耗分项看）；
+  - `rsu_active_count`：平均利用率 > 0 的 RSU 数；
+  - `fairness_applicable = rsu_avg_utilization > 0`；不适用时 `rsu_utilization_cv` 与 `jain_fairness_index` 记为 NaN（不适用），Phase 1 的 `summary()` 原字段口径不变（仍为 0.0）。
+- 类型分解：按 `type` 统计 arrived / completed / timed_out / timeout_rate / completion_rate / avg_delay_s / p95_delay_s（时延仅基于已完成任务，无完成任务时为 NaN）。
+- `--skip-existing`：读取已有 `metrics.csv` 跳过已完成的 (scenario, policy, seed)，支持断点续跑。
+- 校验：`python -m offloading.verify` 在 Phase 1 检查之后追加 Phase 2 检查（类型分解守恒、公平指标口径、聚合、Wilcoxon 已知样例、日志开关、批量落盘）。
