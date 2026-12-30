@@ -91,12 +91,15 @@
 
 - 5.1 基线策略
   - 全本地 `all_local` / 全边缘 `all_edge` / 全云端 `all_cloud`
-  - 任务级 FIFO 首次适配（候选 RSU 按容量排序，按序尝试）
-- 5.2 优化策略（按实际实现选 1–2 个重点）
-  - 贪心加权策略：按任务特征与代价（时延 + 能耗加权）选择执行位置
-  - （可选）动态负载感知 / Lyapunov 或 Q-learning 策略
-- 5.3 策略接口与注册机制（`policies/__init__.py`，插件化）
-- 5.4 复杂度与可扩展性分析
+  - 随机 `random`（每任务在本地/关联 RSU/云端均匀随机，内部固定 seed）
+  - 任务级 FIFO 首次适配 `fifo_first_fit`（按到达顺序，关联 RSU 并发任务数 < `rsu_cpu_cores` 则卸载，超载溢出到云端/本地）
+- 5.2 优化策略：贪心加权 `greedy_weighted`（α=0.5），对照 `greedy_latency`（α=1）与 `greedy_energy`（α=0）
+  - 代价 = α·(预估时延 / deadline) + (1-α)·(预估边际能耗 / 本地能耗)
+  - 预估时延：本地/RSU/云端按当前并发任务数均分算力 + 传输/回程时延
+  - 边际能耗：本地 `κ·c·f²`；RSU `(P_max-P_static)·t_busy`；上行 `P_tx·t_up`；云端 0
+  - （可选扩展）动态负载感知 / Lyapunov 或 Q-learning 策略
+- 5.3 策略接口与注册机制（`policies/__init__.py`：`POLICIES` 无状态函数 + `POLICY_FACTORIES` 配置工厂，插件化）
+- 5.4 复杂度与可扩展性分析（均为 O(新任务数) 单 tick 决策）
 - 5.5 本章小结
 
 ## 第 6 章 实验设计与结果分析（约 25%，Phase 2/4 产出）
@@ -109,12 +112,14 @@
 - 6.3 演示场景实验（3×3、6 车、30 s、192 任务）
   - 三基线对比表（`phase1_report.md` §5）
   - 按任务类型分解结果
-- 6.4 参数敏感性实验（Phase 4 矩阵）
-  - 车辆数 × 任务到达率；RSU 算力 / 能耗权重变化
-  - 图表：箱线图 / 柱状图 / 折线图，每张图只讲一个结论
+- 6.4 参数敏感性实验（Phase 4 矩阵，素材：`docs/phase4_report.md`）
+  - 负载矩阵：车辆数 10/20/40 × 到达率 0.5/1.0/2.0（9 场景）
+  - 条件矩阵：云端回程变长 `cloud_far`、云端弱 `cloud_weak`、边缘算力减半 `rsu_low` 及组合（4 场景）
+  - 关键结果：greedy_latency 13/13 场景时延最优；cloud_weak 下 all_cloud 崩溃（完成率 7.4%）；v40_r2 极端过载完成率对比
+  - 图表：`docs/figures/` 已生成 5 张（fig1 负载折线、fig2 条件分组柱、fig3 过载强调条形、fig4 时延–能耗散点、fig5 均衡 CV），由 `python -m offloading.plots` 生成
 - 6.5 策略综合对比与 trade-off 分析
   - 时延–能耗–负载均衡三者权衡表
-  - 各策略适用场景总结
+  - 各策略适用场景总结（见 `phase4_report.md` §5 推荐表）
 - 6.6 本章小结
 
 ## 第 7 章 总结与展望（约 5%）
@@ -149,5 +154,5 @@
 | 阶段 | 需要补进论文的内容 |
 |---|---|
 | Phase 2 | 批量实验框架描述、`metrics.csv`/`summary.csv` 字段、统计检验方法、按任务类型分解结果 |
-| Phase 3 | 任务级 FIFO 及以上优化策略的算法描述、伪代码、复杂度 |
-| Phase 4 | 参数矩阵场景、完整实验图表、显著性检验结果、trade-off 表 |
+| Phase 3 | 已完成：任务级 FIFO、随机、贪心加权三档策略及对比实验（`docs/phase3_report.md`）；可补伪代码 |
+| Phase 4 | 已完成：13 场景参数矩阵、1040 次运行、汇总表与 Wilcoxon、trade-off 与推荐策略（`docs/phase4_report.md`）；可补图表 |

@@ -295,6 +295,111 @@ def check_batch_pipeline() -> None:
         print("  [OK] skip_existing 重跑不产生重复行")
 
 
+def _unit_state(task_specs: list[dict], rsu_queue: int = 0, capacity: float = 2e9,
+                cloud_rate: float = 2e10, backhaul: float = 0.05, local_queue: int = 0) -> dict:
+    return {
+        "tick": 1,
+        "time": 0.0,
+        "tick_seconds": 0.1,
+        "vehicles": {1: {"rsu_id": 1, "coordinates": None, "local_queue_len": local_queue}},
+        "rsus": {1: {"capacity_cycles": capacity, "utilization": 0.0, "power_w": 159.0,
+                     "queue_len": rsu_queue, "energy_used_j": 0.0}},
+        "cloud": {"compute_rate_cycles_per_sec": cloud_rate, "backhaul_delay_s": backhaul, "queue_len": 0},
+        "new_tasks": task_specs,
+    }
+
+
+def _unit_tasks(n: int, cycles: float = 1e8, s_in: float = 1e5, s_out: float = 1e5, deadline: float = 10.0) -> list[dict]:
+    return [
+        {"id": i, "vehicle_id": 1, "type": "unit", "cycles": cycles, "input_bits": s_in,
+         "output_bits": s_out, "deadline_s": deadline, "arrival_time": 0.0}
+        for i in range(1, n + 1)
+    ]
+
+
+def check_phase3_policies() -> None:
+    print("== Phase 3: 基线/启发式策略 ==")
+    from .policies import all_policy_names, resolve_policy
+    from .policies.heuristics import make_greedy
+
+    cfg = ScenarioConfig()
+
+    # 1) FIFO 首次适配：阈值内走边缘、超载溢出云端、云端超 deadline 溢出本地
+    fifo = resolve_policy("fifo_first_fit", cfg)
+    dec = fifo(_unit_state(_unit_tasks(6)))
+    places = [dec[i]["place"] for i in range(1, 7)]
+    assert places == ["edge"] * 4 + ["cloud"] * 2, places
+    assert all(dec[i]["rsu_id"] == 1 for i in range(1, 5))
+    print("  [OK] FIFO: 队列空时前 4 个任务走边缘（=rsu_cpu_cores），第 5-6 个溢出到云端")
+
+    dec = fifo(_unit_state(_unit_tasks(6, deadline=0.01)))
+    assert [dec[i]["place"] for i in range(5, 7)] == ["local", "local"]
+    print("  [OK] FIFO: 预估云端时延超过 deadline 时溢出到本地")
+
+    dec = fifo(_unit_state(_unit_tasks(3), rsu_queue=3))
+    assert dec[1]["place"] == "edge" and dec[2]["place"] == "cloud" and dec[3]["place"] == "cloud"
+    print("  [OK] FIFO: RSU 已有 3 个并发任务时仅再接纳 1 个")
+
+    # 2) 贪心：云端很慢时，时延优先选边缘；能耗优先选云端（仅上行发射能耗）；
+    #    均衡策略因本地执行能耗远小于 RSU 边际能耗而选本地
+    cloud_slow = _unit_state(_unit_tasks(1), cloud_rate=1e3)
+    assert make_greedy(cfg, alpha=1.0)(cloud_slow)[1]["place"] == "edge"
+    assert make_greedy(cfg, alpha=0.5)(cloud_slow)[1]["place"] == "local"
+    assert make_greedy(cfg, alpha=0.0)(cloud_slow)[1]["place"] == "cloud"
+    print("  [OK] 贪心: 云端慢时 latency→边缘、weighted→本地、energy→云端")
+
+    cloud_fast = _unit_state(_unit_tasks(1, cycles=1e9))  # 计算量大：边缘 0.5 s > 云端回程+计算 0.165 s
+    assert make_greedy(cfg, alpha=1.0)(cloud_fast)[1]["place"] == "cloud"
+    print("  [OK] 贪心: 计算量大时 greedy_latency 选云端（抵消 0.1 s 回程时延）")
+
+    # 3) 所有新策略在泊松场景下可跑通且决策合法（不抛异常）
+    pcfg = ScenarioConfig(name="verify_p3", seed=1, rows=2, cols=2, horizon_ticks=50, vehicle_count=2,
+                          arrival_rate_per_vehicle_per_sec=2.0)
+    with tempfile.TemporaryDirectory() as tmp:
+        generate_scenario(pcfg, tmp)
+        new_names = [n for n in all_policy_names() if n not in ("all_local", "all_edge", "all_cloud")]
+        for name in new_names:
+            res = run_simulation(tmp, resolve_policy(name, pcfg), seed=3, policy_name=name, save_logs=False)
+            assert res.summary["tasks_arrived"] > 0, name
+            assert res.summary["tasks_arrived"] == res.summary["tasks_completed"] + res.summary["tasks_unfinished"], name
+        print(f"  [OK] {len(new_names)} 个新策略在泊松场景下运行通过: {', '.join(new_names)}")
+
+        # 4) 随机策略每次 resolve 重置 RNG：同 seed 两次运行结果完全一致
+        r1 = run_simulation(tmp, resolve_policy("random", pcfg), seed=3, policy_name="random", save_logs=False)
+        r2 = run_simulation(tmp, resolve_policy("random", pcfg), seed=3, policy_name="random", save_logs=False)
+        assert r1.summary == r2.summary and r1.tasks == r2.tasks
+        print("  [OK] random 策略可复现（每次运行新建实例，RNG 重置）")
+
+
+def check_phase4_matrix() -> None:
+    print("== Phase 4: 参数矩阵 ==")
+    from .experiments import ARRIVAL_RATES, VEHICLE_COUNTS, generate_matrix, phase4_configs
+    from .scenario import load_scenario
+
+    configs = phase4_configs()
+    names = [c.name for c in configs]
+    assert len(configs) == 13 and len(set(names)) == 13, names
+    grid = {(c.vehicle_count, c.arrival_rate_per_vehicle_per_sec) for c in configs[:9]}
+    assert grid == {(v, r) for v in VEHICLE_COUNTS for r in ARRIVAL_RATES}, grid
+    assert all(c.rows == 3 and c.cols == 3 and c.horizon_ticks == 300 for c in configs)
+    by_name = {c.name: c for c in configs}
+    assert by_name["cloud_far"].cloud_backhaul_delay_s == 0.2
+    assert by_name["cloud_weak"].cloud_compute_cycles_per_sec == 2e9
+    assert by_name["rsu_low"].rsu_cpu_cores == 2
+    assert by_name["cloud_weak_rsu_low"].cloud_compute_cycles_per_sec == 2e9
+    assert by_name["cloud_weak_rsu_low"].rsu_cpu_cores == 2
+    print(f"  [OK] 矩阵共 {len(configs)} 个唯一场景: 负载矩阵 3x3 + 条件矩阵 4")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dirs = generate_matrix(tmp)
+        assert len(dirs) == 13
+        for cfg in configs:
+            dataset_path, loaded = load_scenario(dirs[cfg.name])
+            assert dataset_path.exists() and loaded.name == cfg.name
+            assert loaded.vehicle_count == cfg.vehicle_count
+        print("  [OK] 13 个场景目录均生成成功，sidecar 配置可回读且一致")
+
+
 def main() -> None:
     check_closed_form()
     check_timeout()
@@ -308,6 +413,12 @@ def main() -> None:
     check_log_switch()
     check_batch_pipeline()
     print("\nPhase 2 全部校验通过。")
+
+    check_phase3_policies()
+    print("\nPhase 3 全部校验通过。")
+
+    check_phase4_matrix()
+    print("\nPhase 4 校验通过。")
 
 
 if __name__ == "__main__":

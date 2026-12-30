@@ -152,3 +152,25 @@
 - 类型分解：按 `type` 统计 arrived / completed / timed_out / timeout_rate / completion_rate / avg_delay_s / p95_delay_s（时延仅基于已完成任务，无完成任务时为 NaN）。
 - `--skip-existing`：读取已有 `metrics.csv` 跳过已完成的 (scenario, policy, seed)，支持断点续跑。
 - 校验：`python -m offloading.verify` 在 Phase 1 检查之后追加 Phase 2 检查（类型分解守恒、公平指标口径、聚合、Wilcoxon 已知样例、日志开关、批量落盘）。
+
+## 12. Phase 3 实现约定（代码：`offloading/policies/baselines.py`、`heuristics.py`）
+
+- 注册机制：`POLICIES` 放无状态 `policy(state)` 函数；`POLICY_FACTORIES` 放工厂 `make_xxx(config) -> policy(state)`，由 `resolve_policy(name, config)` 在**每次运行时新建实例**（保证随机数等内部状态在运行间重置）；`register_policy(name, fn, factory=False)` 可注册任意自定义策略。
+- 新策略（均只读当前 `state`、不预知未来、不修改 state）：
+  - `random`：每任务在 {local, edge(当前关联 RSU), cloud} 均匀随机；内部 `random.Random(config.seed + 7919)`。
+  - `fifo_first_fit`：任务按 id（到达顺序）升序逐个决策；首选当前关联 RSU，适配条件为该 RSU 当前 `queue_len` + 本 tick 已接纳数 `< rsu_cpu_cores`；不适配时预估云端时延 `s_in/r_up + backhaul + c/f_cloud + backhaul + s_out/r_down ≤ deadline` 则云端，否则本地。
+  - `greedy_latency` / `greedy_weighted` / `greedy_energy`（`alpha = 1.0 / 0.5 / 0.0`）：对三种位置计算 `cost = alpha·(d_est/deadline) + (1-alpha)·(e_est/e_local_ref)`，取最小：
+    - 时延估计：本地 `c·(q_local+1)/f_local`；RSU `t_up + c·(q_edge+1)/F_k + t_down`；云端 `t_up + backhaul + c·(q_cloud+1)/f_cloud + backhaul + t_down`
+    - 边际能耗估计：本地 `κ·c·f_local²`；RSU `P_tx·t_up + (P_max-P_static)·t_compute`（静态功耗与卸载决策无关，只计边际）；云端 `P_tx·t_up`
+    - 归一化参考 `e_local_ref` = 该任务本地执行能耗（为 0 时取 1.0）
+  - 注：`queue_len` 只统计计算中（`edge_compute` / `local_compute` / `cloud_compute`）的任务数，上传/下载/回程阶段不计入。
+- 校验：`verify.py` 追加 FIFO 溢出分支、贪心三档对照、新策略泊松场景合法运行、random 可复现等检查。
+
+## 13. Phase 4 参数矩阵（代码：`offloading/experiments.py`）
+
+- 场景矩阵（13 个，统一 3×3 网格、300 tick、dt=0.1 s、默认 3 类任务、场景 seed=0）：
+  - 负载矩阵 9 个：车辆数 {10, 20, 40} × 到达率 {0.5, 1.0, 2.0} 任务/车/s，命名 `v{车数}_r{到达率}`；
+  - 条件矩阵 4 个（20 车、到达率 1.0）：`cloud_far`（回程 0.2 s）、`cloud_weak`（云端 2e9 cycles/s + 回程 0.1 s）、`rsu_low`（RSU 2 核 = 1e9 cycles/s）、`cloud_weak_rsu_low`（组合）。
+- 场景落盘到 `scenarios/phase4/<name>/`（纳入版本控制）；`python -m offloading.experiments generate` 生成，`python -m offloading.experiments run --seeds 0-9 --output results/phase4` 生成并评估。
+- 评估沿用 Phase 2 `run_batch`（8 策略 × 10 seed × 13 场景 = 1040 次运行）；结果结构不变（`scenario` 列区分场景），`results/` 不提交。结果分析见 `docs/phase4_report.md`。
+- 校验：`verify.py` 追加 Phase 4 检查（矩阵 13 个唯一场景、维度/条件参数、场景目录生成与配置回读）。

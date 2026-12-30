@@ -16,8 +16,9 @@ from pathlib import Path
 import pandas as pd
 
 from .metrics import KEY_METRICS, aggregate, paired_tests, run_metrics
-from .policies import POLICIES
+from .policies import all_policy_names, resolve_policy
 from .runner import run_simulation
+from .scenario import load_scenario
 
 
 def parse_seeds(spec: str) -> list[int]:
@@ -85,8 +86,8 @@ def run_batch(
     idx = 0
     for scenario in scenarios:
         scenario_name = Path(scenario).name
+        _, config = load_scenario(scenario)
         for policy_name in policies:
-            policy = POLICIES[policy_name]
             for seed in seeds:
                 idx += 1
                 key = (scenario_name, policy_name, seed)
@@ -97,7 +98,7 @@ def run_batch(
                 logs_dir = output_dir / "logs" / f"{scenario_name}_{policy_name}_seed{seed}" if save_logs else None
                 result = run_simulation(
                     scenario,
-                    policy,
+                    resolve_policy(policy_name, config),
                     seed=seed,
                     policy_name=policy_name,
                     logs_directory=logs_dir,
@@ -152,7 +153,7 @@ def run_batch(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Phase 2 批量实验")
     parser.add_argument("--scenarios", nargs="+", default=["scenarios/demo"], help="一个或多个场景目录")
-    parser.add_argument("--policies", nargs="+", default=sorted(POLICIES), choices=sorted(POLICIES))
+    parser.add_argument("--policies", nargs="+", default=all_policy_names(), choices=all_policy_names())
     parser.add_argument("--seeds", default="0-9", help="seed 列表，如 0-9 或 0,2,5")
     parser.add_argument("--output", default="results/batch", help="输出目录")
     parser.add_argument("--save-logs", action="store_true", help="额外写 EdgeSimPy 逐 tick 日志到 <output>/logs/")

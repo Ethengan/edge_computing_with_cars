@@ -85,18 +85,24 @@ def run_simulation(
 
 
 def main() -> None:
-    from .policies import POLICIES
+    from .policies import all_policy_names, resolve_policy
 
     parser = argparse.ArgumentParser(description="运行任务卸载仿真")
     parser.add_argument("--scenario", default="scenarios/demo", help="场景目录")
-    parser.add_argument("--policy", default="all_edge", choices=sorted(POLICIES))
+    parser.add_argument("--policy", default="all_edge", choices=all_policy_names())
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--logs-dir", default=None)
     parser.add_argument("--no-logs", action="store_true", help="不写 EdgeSimPy 逐 tick 日志")
     args = parser.parse_args()
 
+    _, config = load_scenario(args.scenario)
     result = run_simulation(
-        args.scenario, POLICIES[args.policy], seed=args.seed, logs_directory=args.logs_dir, save_logs=not args.no_logs
+        args.scenario,
+        resolve_policy(args.policy, config),
+        seed=args.seed,
+        policy_name=args.policy,
+        logs_directory=args.logs_dir,
+        save_logs=not args.no_logs,
     )
     print(json.dumps(result.summary, ensure_ascii=False, indent=2))
     print(f"日志目录: {result.logs_directory}")

@@ -1,0 +1,78 @@
+{
+  "name": "cloud_weak",
+  "seed": 0,
+  "rows": 3,
+  "cols": 3,
+  "horizon_ticks": 300,
+  "tick_seconds": 0.1,
+  "vehicle_count": 20,
+  "cell_time_ticks": 10,
+  "base_station_wireless_delay_ms": 5.0,
+  "wired_link_delay_ms": 5.0,
+  "wired_bandwidth_mbps": 100.0,
+  "wireless_uplink_bps": 10000000.0,
+  "wireless_downlink_bps": 20000000.0,
+  "rsu_cpu_cores": 4,
+  "rsu_cycles_per_core_per_sec": 500000000.0,
+  "rsu_max_power_w": 265.0,
+  "rsu_static_power_percentage": 0.6,
+  "cloud_compute_cycles_per_sec": 2000000000.0,
+  "cloud_backhaul_delay_s": 0.1,
+  "vehicle_local_cycles_per_sec": 500000000.0,
+  "local_energy_coefficient": 2e-27,
+  "tx_power_w": 0.5,
+  "arrival_rate_per_vehicle_per_sec": 1.0,
+  "task_types": [
+    {
+      "name": "compute_heavy",
+      "weight": 0.4,
+      "cycles": [
+        600000000.0,
+        1200000000.0
+      ],
+      "input_bits": [
+        100000.0,
+        500000.0
+      ],
+      "output_bits": [
+        50000.0,
+        200000.0
+      ],
+      "deadline_s": 1.2
+    },
+    {
+      "name": "data_heavy",
+      "weight": 0.3,
+      "cycles": [
+        100000000.0,
+        300000000.0
+      ],
+      "input_bits": [
+        1000000.0,
+        3000000.0
+      ],
+      "output_bits": [
+        200000.0,
+        600000.0
+      ],
+      "deadline_s": 1.0
+    },
+    {
+      "name": "latency_sensitive",
+      "weight": 0.3,
+      "cycles": [
+        200000000.0,
+        500000000.0
+      ],
+      "input_bits": [
+        200000.0,
+        600000.0
+      ],
+      "output_bits": [
+        50000.0,
+        200000.0
+      ],
+      "deadline_s": 0.25
+    }
+  ]
+}
